@@ -1,15 +1,23 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
+
+	"github.com/dommiey/chirpy_bootdev/internal/database"
+	"github.com/google/uuid"
+	"github.com/joho/godotenv"
+	_ "github.com/lib/pq" // import psql driver
 )
 
 type apiConfig struct {
 	fileServerHits atomic.Int32
+	dbQueries      *database.Queries
 }
 
 // middle ware func for # of reqs processed
@@ -41,11 +49,24 @@ func (cfg *apiConfig) Metrics(next http.Handler) http.Handler {
 	})
 }
 
-// custom reset method: resets hits count
+// custom reset method: resets hits count and deletes all users (dev platform only)
 func (cfg *apiConfig) Reset(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// only allow resets when running on the dev platform
+		if os.Getenv("PLATFORM") != "dev" {
+			respondWithError(w, 403, "Forbidden")
+			return
+		}
+
 		cfg.fileServerHits.Store(0)
-		next.ServeHTTP(w, r)
+
+		// delete all users
+		if err := cfg.dbQueries.DeleteUsers(r.Context()); err != nil {
+			respondWithError(w, 500, "Error deleting users")
+			return
+		}
+
+		respondWithJSON(w, 200, map[string]string{"message": "All users deleted"})
 	})
 }
 
@@ -69,7 +90,8 @@ func respondWithJSON(w http.ResponseWriter, code int, payload any) {
 	}
 }
 
-func replaceProfanity(msg string) any {
+// custom profanity filter
+func replaceProfanity(msg string) string {
 	message := strings.Split(msg, " ")
 
 	for n, p := range message {
@@ -88,6 +110,17 @@ func replaceProfanity(msg string) any {
 
 func main() {
 	var apiCfg apiConfig
+
+	// init db
+	godotenv.Load()
+	dbURL := os.Getenv("DB_URL")
+	db, err := sql.Open("postgres", dbURL)
+	if err != nil {
+		fmt.Printf("Error opening database: %s\n", err)
+		return
+	}
+	dbQueries := database.New(db)
+	apiCfg.dbQueries = dbQueries
 
 	// init http server mux
 	mux := http.NewServeMux()
@@ -111,20 +144,36 @@ func main() {
 		}
 	})
 
-	// validate JSON body handler
-	mux.HandleFunc("POST /api/validate_chirp", func(w http.ResponseWriter, r *http.Request) {
+	// Create users api handler
+	mux.HandleFunc("POST /api/users", func(w http.ResponseWriter, r *http.Request) {
 		type request struct {
-			Body string `json:"body"`
+			Email string `json:"email"`
 		}
 
-		type cleaned struct {
-			CleanedBody string `json:"cleaned_body"`
-		}
-
-		decoder := json.NewDecoder(r.Body)
 		req := request{}
-		err := decoder.Decode(&req)
+
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			respondWithError(w, 500, "Error decoding body.")
+			return
+		}
+
+		createdUser, err := apiCfg.dbQueries.CreateUser(r.Context(), req.Email)
 		if err != nil {
+			respondWithError(w, 500, "Error creating user")
+			return
+		}
+
+		respondWithJSON(w, 201, createdUser)
+	})
+
+	mux.HandleFunc("POST /api/chirps", func(w http.ResponseWriter, r *http.Request) {
+		type request struct {
+			Body   string `json:"body"`
+			UserID string `json:"user_id"`
+		}
+
+		req := request{}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			respondWithError(w, 500, "Error decoding body.")
 			return
 		}
@@ -138,8 +187,26 @@ func main() {
 			respondWithError(w, 400, "Chirp is too long")
 			return
 		}
+
 		clean := replaceProfanity(req.Body)
-		respondWithJSON(w, 200, clean)
+
+		// user_id must be a valid UUID
+		userUUID, err := uuid.Parse(req.UserID)
+		if err != nil {
+			respondWithError(w, 400, "Invalid user ID.")
+			return
+		}
+
+		createdChirp, err := apiCfg.dbQueries.CreateChirp(r.Context(), database.CreateChirpParams{
+			Body:   clean,
+			UserID: userUUID,
+		})
+		if err != nil {
+			respondWithError(w, 500, "Error creating chirp")
+			return
+		}
+
+		respondWithJSON(w, 201, createdChirp)
 	})
 
 	// metrics handler
@@ -150,8 +217,7 @@ func main() {
 
 	// handler for assets
 	mux.Handle("/assets", http.FileServer(http.Dir(".")))
-	err := s.ListenAndServe()
-	if err != nil {
-		fmt.Printf("Error starting server.")
+	if err := s.ListenAndServe(); err != nil {
+		fmt.Printf("Error starting server: %s\n", err)
 	}
 }
