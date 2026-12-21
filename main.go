@@ -209,6 +209,16 @@ func main() {
 		respondWithJSON(w, 201, createdChirp)
 	})
 
+	mux.HandleFunc("GET /api/chirps", func(w http.ResponseWriter, r *http.Request) {
+		chirps, err := apiCfg.dbQueries.GetChirps(r.Context())
+		if err != nil {
+			respondWithError(w, 500, "Error getting chirps.")
+			return
+		}
+
+		respondWithJSON(w, 200, chirps)
+	})
+
 	// metrics handler
 	mux.Handle("GET /admin/metrics", apiCfg.Metrics(http.FileServer(http.Dir("."))))
 
