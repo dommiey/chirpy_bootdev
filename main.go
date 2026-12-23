@@ -219,6 +219,23 @@ func main() {
 		respondWithJSON(w, 200, chirps)
 	})
 
+	mux.HandleFunc("GET /api/chirps/{chirpID}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("chirpID")
+		chirps, err := apiCfg.dbQueries.GetChirps(r.Context())
+		if err != nil {
+			respondWithError(w, 500, "Error getting chirps.")
+		}
+
+		for _, c := range chirps {
+			if id == c.ID.String() {
+				respondWithJSON(w, 200, c)
+				return
+			}
+
+			respondWithError(w, 404, "Chirp not found.")
+		}
+	})
+
 	// metrics handler
 	mux.Handle("GET /admin/metrics", apiCfg.Metrics(http.FileServer(http.Dir("."))))
 
