@@ -8,7 +8,9 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
+	"github.com/dommiey/chirpy_bootdev/internal/auth"
 	"github.com/dommiey/chirpy_bootdev/internal/database"
 	"github.com/google/uuid"
 	"github.com/joho/godotenv"
@@ -147,7 +149,8 @@ func main() {
 	// Create users api handler
 	mux.HandleFunc("POST /api/users", func(w http.ResponseWriter, r *http.Request) {
 		type request struct {
-			Email string `json:"email"`
+			Email    string `json:"email"`
+			Password string `json:"password"`
 		}
 
 		req := request{}
@@ -157,7 +160,17 @@ func main() {
 			return
 		}
 
-		createdUser, err := apiCfg.dbQueries.CreateUser(r.Context(), req.Email)
+		// hash the password before storing it
+		hash, err := auth.HashPassword(req.Password)
+		if err != nil {
+			respondWithError(w, 500, "Error hashing password.")
+			return
+		}
+
+		createdUser, err := apiCfg.dbQueries.CreateUser(r.Context(), database.CreateUserParams{
+			Email:          req.Email,
+			HashedPassword: hash,
+		})
 		if err != nil {
 			respondWithError(w, 500, "Error creating user")
 			return
@@ -166,6 +179,49 @@ func main() {
 		respondWithJSON(w, 201, createdUser)
 	})
 
+	// handle for login
+	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
+		type request struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+
+		req := request{}
+
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			respondWithError(w, 500, "Error decoding body.")
+			return
+		}
+
+		// look up the user by email
+		user, err := apiCfg.dbQueries.GetUserByEmail(r.Context(), req.Email)
+		if err != nil {
+			respondWithError(w, 401, "Incorrect email or password.")
+			return
+		}
+
+		// verify the submitted password against the stored hash
+		match, err := auth.CheckPasswordHash(req.Password, user.HashedPassword)
+		if err != nil || !match {
+			respondWithError(w, 401, "Incorrect email or password.")
+			return
+		}
+
+		// return the user without exposing the password hash
+		respondWithJSON(w, 200, struct {
+			ID        uuid.UUID `json:"id"`
+			CreatedAt time.Time `json:"created_at"`
+			UpdatedAt time.Time `json:"updated_at"`
+			Email     string    `json:"email"`
+		}{
+			ID:        user.ID,
+			CreatedAt: user.CreatedAt,
+			UpdatedAt: user.UpdatedAt,
+			Email:     user.Email,
+		})
+	})
+
+	// handle for creating a chirp
 	mux.HandleFunc("POST /api/chirps", func(w http.ResponseWriter, r *http.Request) {
 		type request struct {
 			Body   string `json:"body"`
@@ -184,7 +240,7 @@ func main() {
 			return
 		}
 		if len(req.Body) > 140 {
-			respondWithError(w, 400, "Chirp is too long")
+			respondWithError(w, 400, "Chirp is too long.")
 			return
 		}
 
@@ -202,7 +258,7 @@ func main() {
 			UserID: userUUID,
 		})
 		if err != nil {
-			respondWithError(w, 500, "Error creating chirp")
+			respondWithError(w, 500, "Error creating chirp.")
 			return
 		}
 
@@ -219,6 +275,7 @@ func main() {
 		respondWithJSON(w, 200, chirps)
 	})
 
+	// handle for getting chirps by their IDs
 	mux.HandleFunc("GET /api/chirps/{chirpID}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("chirpID")
 		chirps, err := apiCfg.dbQueries.GetChirps(r.Context())
