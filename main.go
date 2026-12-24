@@ -193,14 +193,12 @@ func main() {
 			return
 		}
 
-		// look up the user by email
 		user, err := apiCfg.dbQueries.GetUserByEmail(r.Context(), req.Email)
 		if err != nil {
 			respondWithError(w, 401, "Incorrect email or password.")
 			return
 		}
 
-		// verify the submitted password against the stored hash
 		match, err := auth.CheckPasswordHash(req.Password, user.HashedPassword)
 		if err != nil || !match {
 			respondWithError(w, 401, "Incorrect email or password.")
