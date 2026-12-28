@@ -20,6 +20,7 @@ import (
 type apiConfig struct {
 	fileServerHits atomic.Int32
 	dbQueries      *database.Queries
+	secret         string
 }
 
 // middle ware func for # of reqs processed
@@ -113,8 +114,12 @@ func replaceProfanity(msg string) string {
 func main() {
 	var apiCfg apiConfig
 
+	// load .env
+	if err := godotenv.Load(); err != nil {
+		fmt.Printf("Unable to load godotenv.")
+	}
+
 	// init db
-	godotenv.Load()
 	dbURL := os.Getenv("DB_URL")
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
@@ -123,6 +128,10 @@ func main() {
 	}
 	dbQueries := database.New(db)
 	apiCfg.dbQueries = dbQueries
+
+	// Load secret
+	secret := os.Getenv("secret")
+	apiCfg.secret = secret
 
 	// init http server mux
 	mux := http.NewServeMux()
@@ -182,8 +191,9 @@ func main() {
 	// handle for login
 	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		type request struct {
-			Email    string `json:"email"`
-			Password string `json:"password"`
+			Email            string `json:"email"`
+			Password         string `json:"password"`
+			ExpiresInSeconds int    `json:"expires_in_seconds"` // optional
 		}
 
 		req := request{}
@@ -191,6 +201,13 @@ func main() {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			respondWithError(w, 500, "Error decoding body.")
 			return
+		}
+
+		switch {
+		case req.ExpiresInSeconds == 0:
+			req.ExpiresInSeconds = 360
+		case req.ExpiresInSeconds > 360:
+			req.ExpiresInSeconds = 360
 		}
 
 		user, err := apiCfg.dbQueries.GetUserByEmail(r.Context(), req.Email)
@@ -205,25 +222,44 @@ func main() {
 			return
 		}
 
+		token, err := auth.MakeJWT(user.ID, secret, time.Duration(req.ExpiresInSeconds)*time.Second)
+		if err != nil {
+			fmt.Printf("Unable to make JWT: %v", err)
+		}
 		// return the user without exposing the password hash
 		respondWithJSON(w, 200, struct {
 			ID        uuid.UUID `json:"id"`
 			CreatedAt time.Time `json:"created_at"`
 			UpdatedAt time.Time `json:"updated_at"`
 			Email     string    `json:"email"`
+			Token     string    `json:"token"`
 		}{
 			ID:        user.ID,
 			CreatedAt: user.CreatedAt,
 			UpdatedAt: user.UpdatedAt,
 			Email:     user.Email,
+			Token:     token,
 		})
 	})
 
 	// handle for creating a chirp
 	mux.HandleFunc("POST /api/chirps", func(w http.ResponseWriter, r *http.Request) {
 		type request struct {
-			Body   string `json:"body"`
-			UserID string `json:"user_id"`
+			Body string `json:"body"`
+		}
+
+		// users must be authenticated: pull the JWT from the request
+		// headers and validate it before allowing the chirp to be created
+		tokenString, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, 401, "Couldn't retrieve JWT")
+			return
+		}
+
+		userID, err := auth.ValidateJWT(tokenString, apiCfg.secret)
+		if err != nil {
+			respondWithError(w, 401, "Couldn't validate JWT")
+			return
 		}
 
 		req := request{}
@@ -244,16 +280,11 @@ func main() {
 
 		clean := replaceProfanity(req.Body)
 
-		// user_id must be a valid UUID
-		userUUID, err := uuid.Parse(req.UserID)
-		if err != nil {
-			respondWithError(w, 400, "Invalid user ID.")
-			return
-		}
-
+		// attribute the chirp to the user embedded in the JWT,
+		// not to anything supplied in the request body
 		createdChirp, err := apiCfg.dbQueries.CreateChirp(r.Context(), database.CreateChirpParams{
 			Body:   clean,
-			UserID: userUUID,
+			UserID: userID,
 		})
 		if err != nil {
 			respondWithError(w, 500, "Error creating chirp.")
