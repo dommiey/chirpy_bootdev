@@ -255,6 +255,50 @@ func main() {
 		})
 	})
 
+	// handle for updating a user's email and password
+	mux.HandleFunc("PUT /api/users", func(w http.ResponseWriter, r *http.Request) {
+		type request struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+
+		token, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, 401, "Couldn't retrieve JWT")
+			return
+		}
+
+		userID, err := auth.ValidateJWT(token, apiCfg.secret)
+		if err != nil {
+			respondWithError(w, 401, "Couldn't validate JWT")
+			return
+		}
+
+		req := request{}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			respondWithError(w, 500, "Error decoding body.")
+			return
+		}
+
+		hash, err := auth.HashPassword(req.Password)
+		if err != nil {
+			respondWithError(w, 500, "Error hashing password.")
+			return
+		}
+
+		updatedUser, err := apiCfg.dbQueries.UpdateUser(r.Context(), database.UpdateUserParams{
+			Email:          req.Email,
+			HashedPassword: hash,
+			ID:             userID,
+		})
+		if err != nil {
+			respondWithError(w, 500, "Error updating user.")
+			return
+		}
+
+		respondWithJSON(w, 200, updatedUser)
+	})
+
 	// handle for creating a chirp
 	mux.HandleFunc("POST /api/chirps", func(w http.ResponseWriter, r *http.Request) {
 		type request struct {
@@ -293,8 +337,7 @@ func main() {
 
 		clean := replaceProfanity(req.Body)
 
-		// attribute the chirp to the user embedded in the JWT,
-		// not to anything supplied in the request body
+		// attribute the chirp to the user embedded in the JWT
 		createdChirp, err := apiCfg.dbQueries.CreateChirp(r.Context(), database.CreateChirpParams{
 			Body:   clean,
 			UserID: userID,
@@ -316,8 +359,7 @@ func main() {
 			return
 		}
 
-		// look the token up in the db and confirm it's still usable:
-		// it must exist, not be revoked, and not be expired
+		// look the token up in the db and confirm it's still usable
 		storedToken, err := apiCfg.dbQueries.GetRefreshToken(r.Context(), refreshToken)
 		if err != nil {
 			respondWithError(w, 401, "Couldn't validate refresh token")
@@ -357,7 +399,6 @@ func main() {
 			return
 		}
 
-		// success: 204 No Content, no body
 		w.WriteHeader(http.StatusNoContent)
 	})
 
