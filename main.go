@@ -191,9 +191,8 @@ func main() {
 	// handle for login
 	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		type request struct {
-			Email            string `json:"email"`
-			Password         string `json:"password"`
-			ExpiresInSeconds int    `json:"expires_in_seconds"` // optional
+			Email    string `json:"email"`
+			Password string `json:"password"`
 		}
 
 		req := request{}
@@ -201,13 +200,6 @@ func main() {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			respondWithError(w, 500, "Error decoding body.")
 			return
-		}
-
-		switch {
-		case req.ExpiresInSeconds == 0:
-			req.ExpiresInSeconds = 360
-		case req.ExpiresInSeconds > 360:
-			req.ExpiresInSeconds = 360
 		}
 
 		user, err := apiCfg.dbQueries.GetUserByEmail(r.Context(), req.Email)
@@ -222,23 +214,44 @@ func main() {
 			return
 		}
 
-		token, err := auth.MakeJWT(user.ID, secret, time.Duration(req.ExpiresInSeconds)*time.Second)
+		// access token: JWT that expires after 1 hour
+		token, err := auth.MakeJWT(user.ID, secret, time.Hour)
 		if err != nil {
-			fmt.Printf("Unable to make JWT: %v", err)
+			respondWithError(w, 500, "Error creating access token.")
+			return
 		}
+
+		// refresh token: stored in the db, expires after 60 days
+		refreshToken, err := auth.MakeRefreshToken()
+		if err != nil {
+			respondWithError(w, 500, "Error creating refresh token.")
+			return
+		}
+
+		_, err = apiCfg.dbQueries.CreateRefreshToken(r.Context(), database.CreateRefreshTokenParams{
+			Token:  refreshToken,
+			UserID: user.ID,
+		})
+		if err != nil {
+			respondWithError(w, 500, "Error storing refresh token.")
+			return
+		}
+
 		// return the user without exposing the password hash
 		respondWithJSON(w, 200, struct {
-			ID        uuid.UUID `json:"id"`
-			CreatedAt time.Time `json:"created_at"`
-			UpdatedAt time.Time `json:"updated_at"`
-			Email     string    `json:"email"`
-			Token     string    `json:"token"`
+			ID           uuid.UUID `json:"id"`
+			CreatedAt    time.Time `json:"created_at"`
+			UpdatedAt    time.Time `json:"updated_at"`
+			Email        string    `json:"email"`
+			Token        string    `json:"token"`
+			RefreshToken string    `json:"refresh_token"`
 		}{
-			ID:        user.ID,
-			CreatedAt: user.CreatedAt,
-			UpdatedAt: user.UpdatedAt,
-			Email:     user.Email,
-			Token:     token,
+			ID:           user.ID,
+			CreatedAt:    user.CreatedAt,
+			UpdatedAt:    user.UpdatedAt,
+			Email:        user.Email,
+			Token:        token,
+			RefreshToken: refreshToken,
 		})
 	})
 
@@ -292,6 +305,60 @@ func main() {
 		}
 
 		respondWithJSON(w, 201, createdChirp)
+	})
+
+	// handle for refreshing an access token with a valid refresh token
+	mux.HandleFunc("POST /api/refresh", func(w http.ResponseWriter, r *http.Request) {
+		// pull the refresh token from the request headers
+		refreshToken, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, 401, "Couldn't validate token")
+			return
+		}
+
+		// look the token up in the db and confirm it's still usable:
+		// it must exist, not be revoked, and not be expired
+		storedToken, err := apiCfg.dbQueries.GetRefreshToken(r.Context(), refreshToken)
+		if err != nil {
+			respondWithError(w, 401, "Couldn't validate refresh token")
+			return
+		}
+		if storedToken.RevokedAt.Valid || storedToken.ExpiresAt.Before(time.Now()) {
+			respondWithError(w, 401, "Couldn't validate refresh token")
+			return
+		}
+
+		// issue a fresh 1-hour JWT for the user the token belongs to
+		newToken, err := auth.MakeJWT(storedToken.UserID, secret, time.Hour)
+		if err != nil {
+			respondWithError(w, 500, "Error creating access token.")
+			return
+		}
+
+		respondWithJSON(w, 200, struct {
+			Token string `json:"token"`
+		}{
+			Token: newToken,
+		})
+	})
+
+	// handle for revoking a refresh token
+	mux.HandleFunc("POST /api/revoke", func(w http.ResponseWriter, r *http.Request) {
+		refreshToken, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, 401, "Couldn't validate refresh token")
+			return
+		}
+
+		// mark the token revoked and bump updated_at to match
+		err = apiCfg.dbQueries.RevokeToken(r.Context(), refreshToken)
+		if err != nil {
+			respondWithError(w, 500, "Error revoking refresh token.")
+			return
+		}
+
+		// success: 204 No Content, no body
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	mux.HandleFunc("GET /api/chirps", func(w http.ResponseWriter, r *http.Request) {

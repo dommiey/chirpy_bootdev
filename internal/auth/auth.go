@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -84,4 +86,17 @@ func GetBearerToken(headers http.Header) (string, error) {
 		return "", fmt.Errorf("Authorization header contains no token")
 	}
 	return token, nil
+}
+
+func MakeRefreshToken() (string, error) {
+	// init byte slice of length 32 (256 bits)
+	randomBytes := make([]byte, 32)
+
+	// fill slice with random bytes
+	_, err := rand.Read(randomBytes)
+	if err != nil {
+		return "", fmt.Errorf("Error generating random bytes: %w", err)
+	}
+
+	return hex.EncodeToString(randomBytes), nil
 }
